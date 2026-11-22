@@ -749,8 +749,8 @@ export const examSessionRoutes: FastifyPluginAsync<ExamRouteOptions> = async (
         try { await recordLearnerEvent(db, userId, 'exam_submitted'); }
         catch (err) { req.log.warn({ err, examId }, 'Optional exam analytics event was not recorded'); }
         const member = `user:${userId}`;
-        await redis.submitExamScore(examId, member, candidateKey, score, authoritativeTimeTaken);
-        rankInfo = await redis.getUserExamRank(examId, member);
+        rankInfo = await redis.submitExamScoreAndGetRank(examId, member, candidateKey, score, authoritativeTimeTaken);
+        await redis.del(`daily_test:standings:${examId}`).catch(() => undefined);
         try {
           await db.query('UPDATE exam_submissions SET rank=$1 WHERE id=$2::uuid', [rankInfo.rank, submissionId]);
         } catch (err) {

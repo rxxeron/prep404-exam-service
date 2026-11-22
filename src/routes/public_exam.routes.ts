@@ -254,10 +254,13 @@ export const publicExamRoutes: FastifyPluginAsync<{ db: Pool; redis: RedisServic
       const member = `guest:${sessionId}`;
 
       const maxAllowedSeconds = (exam.duration_seconds || 1800) + 120;
+      let rankInfo: { rank: number; totalCandidates: number };
       if (authoritativeTimeTaken <= maxAllowedSeconds) {
-        await redis.submitExamScore(exam.id, member, displayName, score, authoritativeTimeTaken);
+        rankInfo = await redis.submitExamScoreAndGetRank(exam.id, member, displayName, score, authoritativeTimeTaken);
+        await redis.del(`daily_test:standings:${exam.id}`).catch(() => undefined);
+      } else {
+        rankInfo = await redis.getUserExamRank(exam.id, member);
       }
-      const rankInfo = await redis.getUserExamRank(exam.id, member);
       if (sessionId) await recordExamSessionCompletion(db, exam.id, sessionId).catch((err) => req.log.warn({ err, examId: exam.id }, 'Unable to record public exam completion'));
 
       return {

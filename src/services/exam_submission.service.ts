@@ -205,8 +205,14 @@ export async function persistExamAttempt(
   // The submission is already saved; a ranking outage must not turn it into an error.
   try {
     const member = `user:${attempt.userId}`;
-    await redis.submitExamScore(attempt.examId, member, `${attempt.candidateName} (${attempt.candidateInstitution})`, attempt.score, attempt.timeTakenSeconds);
-    const rankInfo = await redis.getUserExamRank(attempt.examId, member);
+    const rankInfo = await redis.submitExamScoreAndGetRank(
+      attempt.examId,
+      member,
+      `${attempt.candidateName} (${attempt.candidateInstitution})`,
+      attempt.score,
+      attempt.timeTakenSeconds,
+    );
+    await redis.del(`daily_test:standings:${attempt.examId}`).catch(() => undefined);
     try {
       await db.query('UPDATE exam_submissions SET rank=$1 WHERE id=$2::uuid', [rankInfo.rank, submissionId]);
     } catch (err) {

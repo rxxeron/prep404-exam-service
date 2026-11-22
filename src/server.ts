@@ -11,6 +11,7 @@ import { Pool } from 'pg';
 import { RedisService } from './redis/redis.service';
 import { sendInternalError } from './services/http_errors';
 import { examCatalogRoutes } from './routes/exam_catalog.routes';
+import { examFeedRoutes } from './routes/exam_feed.routes';
 import { dailyTestRoutes } from './routes/daily_test.routes';
 import { examSessionRoutes } from './routes/exam_session.routes';
 import { publicExamRoutes } from './routes/public_exam.routes';
@@ -126,6 +127,7 @@ export async function buildApp(): Promise<FastifyInstance> {
   app.decorate('db', db);
   app.decorate('redisService', redisService);
   await app.register(examCatalogRoutes, routeOptions);
+  await app.register(examFeedRoutes, routeOptions);
   await app.register(dailyTestRoutes, routeOptions);
   await app.register(examSessionRoutes, routeOptions);
   await app.register(publicExamRoutes, routeOptions);

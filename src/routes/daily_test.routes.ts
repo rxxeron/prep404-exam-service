@@ -2,6 +2,7 @@ import { FastifyInstance, FastifyPluginAsync, FastifyReply, FastifyRequest } fro
 import { Pool } from 'pg';
 import { RedisService } from '../redis/redis.service';
 import { sendInternalError } from '../services/http_errors';
+import { getExamCacheVersion } from '../services/exam_cache.service';
 export type ExamRouteOptions = { db: Pool; redis: RedisService };
 import { resolveCandidateIdentity } from '../services/learner_identity.service';
 
@@ -28,7 +29,8 @@ export const dailyTestRoutes: FastifyPluginAsync<ExamRouteOptions> = async (
       return reply.status(400).send({ error: 'Invalid university code.' });
     }
     const userId = identity.userId;
-    const cacheKey = `daily_test:today:${uni}`;
+    const cacheVersion = await getExamCacheVersion(redis);
+    const cacheKey = `daily_test:today:v${cacheVersion}:${uni}`;
 
     let compiledPayload: any = null;
 
@@ -52,6 +54,8 @@ export const dailyTestRoutes: FastifyPluginAsync<ExamRouteOptions> = async (
           FROM exams e
           LEFT JOIN universities u ON u.id = e.target_university_id
           WHERE e.is_active = true
+            AND COALESCE(e.is_draft, false) = false
+            AND e.exam_type = 'daily_live'
             AND (e.starts_at IS NULL OR e.starts_at <= now())
             AND (e.ends_at IS NULL OR e.ends_at > now())
         `;
@@ -60,11 +64,11 @@ export const dailyTestRoutes: FastifyPluginAsync<ExamRouteOptions> = async (
           params.push(uni);
           query += ` AND (LOWER(u.code) = $1 OR LOWER(u.slug) = $1)`;
         }
-        query += ` ORDER BY e.created_at DESC LIMIT 1`;
+        query += ` ORDER BY e.ends_at ASC NULLS LAST, e.created_at DESC LIMIT 1`;
 
         let examRes = await db.query(query, params);
-        if (examRes.rows.length === 0) {
-          // Fallback to any latest active exam
+        if (examRes.rows.length === 0 && uni !== 'all') {
+          // Fallback 1: any active daily_live exam
           examRes = await db.query(`
             SELECT e.id, e.title, e.track, ROUND(e.duration_seconds / 60) AS "durationMinutes",
                    e.total_marks AS "totalMarks", COALESCE(e.negative_mark_per_question, 0.25) AS "negativeMark",
@@ -72,6 +76,23 @@ export const dailyTestRoutes: FastifyPluginAsync<ExamRouteOptions> = async (
             FROM exams e
             LEFT JOIN universities u ON u.id = e.target_university_id
             WHERE e.is_active = true
+              AND COALESCE(e.is_draft, false) = false
+              AND e.exam_type = 'daily_live'
+              AND (e.starts_at IS NULL OR e.starts_at <= now())
+              AND (e.ends_at IS NULL OR e.ends_at > now())
+            ORDER BY e.ends_at ASC NULLS LAST, e.created_at DESC LIMIT 1
+          `);
+        }
+        if (examRes.rows.length === 0) {
+          // Fallback 2 (legacy): any latest active non-draft exam
+          examRes = await db.query(`
+            SELECT e.id, e.title, e.track, ROUND(e.duration_seconds / 60) AS "durationMinutes",
+                   e.total_marks AS "totalMarks", COALESCE(e.negative_mark_per_question, 0.25) AS "negativeMark",
+                   u.code AS "universityCode", u.full_name AS "universityName", u.logo_url AS "universityLogo"
+            FROM exams e
+            LEFT JOIN universities u ON u.id = e.target_university_id
+            WHERE e.is_active = true
+              AND COALESCE(e.is_draft, false) = false
               AND (e.starts_at IS NULL OR e.starts_at <= now())
               AND (e.ends_at IS NULL OR e.ends_at > now())
             ORDER BY e.created_at DESC LIMIT 1
@@ -154,6 +175,7 @@ export const dailyTestRoutes: FastifyPluginAsync<ExamRouteOptions> = async (
     if (db && compiledPayload?.examId) {
       try {
         const availability = await db.query(`SELECT 1 FROM public.exams WHERE id=$1::uuid AND is_active=true
+          AND COALESCE(is_draft, false) = false
           AND (starts_at IS NULL OR starts_at <= now()) AND (ends_at IS NULL OR ends_at > now())`, [compiledPayload.examId]);
         if (!availability.rowCount) return reply.status(404).send({ error: 'No active daily test is available right now.' });
       } catch (err) {
