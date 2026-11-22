@@ -17,6 +17,7 @@ import { examSessionRoutes } from './routes/exam_session.routes';
 import { publicExamRoutes } from './routes/public_exam.routes';
 import { questionRoutes } from './routes/question.routes';
 import { practiceRoutes } from './routes/practice.routes';
+import { printableOmrRoutes } from './routes/printable_omr.routes';
 import { admissionJourneyRoutes } from './routes/admission_journey.routes';
 import { startExamSessionRetentionJob } from './services/exam_session_telemetry.service';
 
@@ -133,6 +134,7 @@ export async function buildApp(): Promise<FastifyInstance> {
   await app.register(publicExamRoutes, routeOptions);
   await app.register(questionRoutes, routeOptions);
   await app.register(practiceRoutes, routeOptions);
+  await app.register(printableOmrRoutes, { db });
   await app.register(admissionJourneyRoutes, { db });
 
   return app;
