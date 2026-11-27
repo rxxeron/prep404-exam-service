@@ -1,6 +1,17 @@
-import { FastifyInstance, FastifyPluginAsync, FastifyReply } from 'fastify';
+import { FastifyInstance, FastifyPluginAsync, FastifyReply, FastifyRequest } from 'fastify';
 import { Pool } from 'pg';
 import { sendInternalError } from '../services/http_errors';
+import { verifySupabaseAccessToken } from '../services/supabase_auth.service';
+
+async function resolveOptionalUserId(req: FastifyRequest): Promise<string | null> {
+  const bearer = req.headers.authorization?.match(/^Bearer\s+(.+)$/i)?.[1];
+  if (!bearer) return null;
+  try {
+    return (await verifySupabaseAccessToken(bearer)).id;
+  } catch {
+    return null;
+  }
+}
 
 export const admissionJourneyRoutes: FastifyPluginAsync<{ db: Pool }> = async (
   app: FastifyInstance,
@@ -19,6 +30,7 @@ export const admissionJourneyRoutes: FastifyPluginAsync<{ db: Pool }> = async (
     if (!db) return reply.status(503).send({ error: 'Database service unavailable' });
 
     try {
+      const userId = await resolveOptionalUserId(req);
       const targetUni = (req.query.universityCode || 'BRACU').trim().toUpperCase();
       const requestedTrack = (req.query.category || '').trim().toLowerCase();
       const horizonDays = parseInt(req.query.horizon || '0', 10);
@@ -26,7 +38,10 @@ export const admissionJourneyRoutes: FastifyPluginAsync<{ db: Pool }> = async (
       // 1. Fetch University from database
       const uniRes = await db.query(`
         SELECT id, code, full_name AS "fullName", short_name AS "shortName", logo_url AS "logoUrl",
-               campus_location AS "campusLocation", exam_pattern_summary AS "examPatternSummary"
+               campus_location AS "campusLocation", exam_pattern_summary AS "examPatternSummary",
+               COALESCE(theme_gradient_hex, ARRAY['#542747', '#7A3667', '#FF7A36']) AS "themeGradientHex",
+               COALESCE(accent_color_hex, '#FF7A36') AS "accentColorHex",
+               COALESCE(default_department_label, 'Faculty of Engineering & Sciences') AS "defaultDepartmentLabel"
         FROM universities
         WHERE UPPER(code) = $1 OR UPPER(slug) = $1 OR UPPER(short_name) = $1
         LIMIT 1;
@@ -160,22 +175,36 @@ export const admissionJourneyRoutes: FastifyPluginAsync<{ db: Pool }> = async (
       const isArch = activeTrack === 'architecture';
 
       const relevantExams = allExams.filter((e: any) => {
-        const t = e.title.toLowerCase();
+        const t = (e.title || '').toLowerCase();
+        const qCount = parseInt(e.totalQuestions, 10) || 0;
+        if (t.includes('healer pyq') || qCount > 150) return false;
         if (isBusiness) {
-          if (t.includes('physics') || t.includes('higher math') || t.includes('calculus')) return false;
+          if (t.includes('physics') || t.includes('higher math') || t.includes('calculus') || t.includes('pharmacy') || t.includes('engineering')) return false;
           return true;
         }
         if (isPharm) {
-          if (t.includes('higher math') || t.includes('calculus') || t.includes('mechanical')) return false;
+          if (t.includes('higher math') || t.includes('calculus') || t.includes('mechanical') || t.includes('business') || t.includes('bba') || t.includes('engineering')) return false;
           return true;
         }
         if (isArch) {
-          if (t.includes('biology') || t.includes('chemistry')) return false;
+          if (t.includes('biology') || t.includes('chemistry') || t.includes('pharmacy')) return false;
           return true;
         }
-        if (t.includes('biology') || t.includes('general knowledge') || (t.includes('business') && !t.includes('engineering'))) return false;
+        if (t.includes('biology') || t.includes('pharmacy') || t.includes('b.pharm') || t.includes('general knowledge') || (t.includes('business') && !t.includes('engineering')) || t.includes('bba')) return false;
         return true;
       });
+
+      // Fetch completed exam IDs for authenticated learner so isCompleted is 100% server-authoritative
+      const completedExamIds = new Set<string>();
+      if (userId) {
+        const compRes = await db.query(
+          `SELECT DISTINCT exam_id::text AS "examId" FROM public.exam_submissions WHERE user_id = $1::uuid AND exam_id IS NOT NULL;`,
+          [userId]
+        ).catch(() => ({ rows: [] as any[] }));
+        for (const r of compRes.rows) {
+          if (r.examId) completedExamIds.add(String(r.examId));
+        }
+      }
 
       const sectionExams = relevantExams.filter((e: any) => e.examType === 'section_exam');
       const modelTests = relevantExams.filter((e: any) => e.examType === 'model_test' || e.examType === 'daily_live');
@@ -320,9 +349,10 @@ export const admissionJourneyRoutes: FastifyPluginAsync<{ db: Pool }> = async (
           : (spec.sessionSlot.includes('Evening') ? 'Evening' : '');
         const displayDay = slotTag ? `Day ${spec.dayNumber} · ${slotTag}` : `Day ${spec.dayNumber}`;
 
+        const slugVal = ex?.id || id;
         const item = {
           id: id,
-          slug: ex?.id || id,
+          slug: slugVal,
           title: title,
           subtitle: subtitle,
           pillar: spec.pillar,
@@ -332,8 +362,9 @@ export const admissionJourneyRoutes: FastifyPluginAsync<{ db: Pool }> = async (
           totalQuestions: parseInt(ex?.totalQuestions, 10) || 30,
           durationMinutes: ex?.durationMinutes || 30,
           totalMarks: parseFloat(ex?.totalMarks) || 30,
-          negativeMark: parseFloat(ex?.negativeMarking) || 0.25,
-          difficulty: difficulty
+          negativeMark: parseFloat(ex?.negativeMarking ?? '0'),
+          difficulty: difficulty,
+          isCompleted: completedExamIds.has(String(id)) || completedExamIds.has(String(slugVal)),
         };
 
         if (spec.pillar === 'topicWise') stage1Tests.push(item);
@@ -449,6 +480,9 @@ export const admissionJourneyRoutes: FastifyPluginAsync<{ db: Pool }> = async (
           u.full_name AS "fullName",
           u.short_name AS "shortName",
           u.logo_url AS "logoUrl",
+          COALESCE(u.theme_gradient_hex, ARRAY['#542747', '#7A3667', '#FF7A36']) AS "themeGradientHex",
+          COALESCE(u.accent_color_hex, '#FF7A36') AS "accentColorHex",
+          COALESCE(u.default_department_label, 'Faculty of Engineering & Sciences') AS "defaultDepartmentLabel",
           p.id AS "patternId",
           p.slug AS "patternSlug",
           p.pattern_name AS "patternName",
@@ -469,7 +503,42 @@ export const admissionJourneyRoutes: FastifyPluginAsync<{ db: Pool }> = async (
       }
       query += ` ORDER BY u.code, p.pattern_name;`;
 
-      const res = await db.query(query, params);
+      const [res, milestoneRes, dailyRes] = await Promise.all([
+        db.query(query, params),
+        db.query(`
+          SELECT university_id AS "universityId", track_category AS "trackCategory",
+                 node_order AS "nodeOrder", node_role AS "nodeRole", label,
+                 subtitle_template AS "subtitleTemplate", x_percent AS "xPercent",
+                 y_percent AS "yPercent", unlock_condition AS "unlockCondition",
+                 covered_topics AS "coveredTopics", min_progress_to_unlock AS "minProgressToUnlock"
+          FROM public.roadmap_milestone_templates
+          WHERE is_active = true
+          ORDER BY node_order ASC;
+        `).catch(() => ({ rows: [] as any[] })),
+        db.query(`
+          SELECT
+            e.target_university_id AS "universityId",
+            e.title,
+            ROUND(e.duration_seconds / 60)::int AS "durationMinutes",
+            e.total_marks AS "totalMarks",
+            (SELECT COUNT(*) FROM public.exam_questions eq WHERE eq.exam_id = e.id)::int AS "questionCount",
+            (SELECT COUNT(DISTINCT es.user_id) FROM public.exam_submissions es WHERE es.exam_id = e.id)::int AS "participantCount"
+          FROM public.exams e
+          WHERE e.is_active = true
+            AND COALESCE(e.is_draft, false) = false
+            AND e.exam_type IN ('daily_live', 'model_test')
+          ORDER BY (e.exam_type = 'daily_live') DESC, e.starts_at DESC NULLS LAST, e.created_at DESC;
+        `).catch(() => ({ rows: [] as any[] })),
+      ]);
+
+      const dailyByUni = new Map<string, any>();
+      for (const d of dailyRes.rows) {
+        if (d.universityId && !dailyByUni.has(d.universityId)) {
+          dailyByUni.set(d.universityId, d);
+        }
+      }
+
+      const defaultMilestones = milestoneRes.rows.filter((m: any) => !m.universityId);
 
       let rows = res.rows;
       if (requestedCategory) {
@@ -496,10 +565,42 @@ export const admissionJourneyRoutes: FastifyPluginAsync<{ db: Pool }> = async (
         });
       }
 
+      const enrichedRows = rows.map((r: any) => {
+        const uniMilestones = milestoneRes.rows.filter((m: any) => m.universityId === r.universityId);
+        const rawMilestones = uniMilestones.length > 0 ? uniMilestones : defaultMilestones;
+        const shortName = r.shortName || r.universityCode || 'UNI';
+        const key = (r.universitySlug || r.universityCode || 'uni').toLowerCase();
+        const daily = dailyByUni.get(r.universityId);
+        const pCount = Number(daily?.participantCount ?? 0);
+
+        const hikingNodes = rawMilestones.map((m: any, idx: number) => ({
+          id: `${key}_${m.nodeRole === 'summit' ? 'summit' : idx + 1}`,
+          label: m.label,
+          subtitle: String(m.subtitleTemplate || '').replace(/\{university\}/gi, shortName),
+          type: m.nodeRole === 'summit' ? 'summit' : (idx === 0 ? 'active' : 'locked'),
+          xPercent: Number(m.xPercent ?? 50),
+          yPercent: Number(m.yPercent ?? 50),
+          unlockCondition: m.unlockCondition,
+          coveredTopics: Array.isArray(m.coveredTopics) ? m.coveredTopics : [],
+        }));
+
+        return {
+          ...r,
+          dailyExamTitle: daily?.title || `${shortName} Daily Model Test`,
+          dailyExamDesc: daily
+            ? `${shortName} Official Pattern • ${daily.questionCount || 25} Questions • ${daily.durationMinutes || 25} Mins`
+            : `${shortName} Standard Admission Pattern • ${r.durationMinutes || 60} Mins`,
+          dailyExamParticipants: pCount > 0
+            ? `${pCount} ${shortName} Candidates Participated`
+            : `Live ${shortName} Arena Open`,
+          hikingNodes,
+        };
+      });
+
       return {
         success: true,
-        count: rows.length,
-        patterns: rows,
+        count: enrichedRows.length,
+        patterns: enrichedRows,
       };
     } catch (err: any) {
       return sendInternalError(reply, err);
