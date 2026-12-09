@@ -13,11 +13,20 @@ export const questionRoutes: FastifyPluginAsync<{ db: Pool; redis: RedisService 
 
   // Dynamic Question Bank Endpoint (Strictly queries Supabase PostgreSQL and Redis)
   app.get('/api/v1/questions', async (
-    req: FastifyRequest<{ Querystring: { subjectId?: string; topicId?: string; targetUni?: string; limit?: string; random?: string } }>,
+    req: FastifyRequest<{ Querystring: { subjectId?: string; topicId?: string; subtopicId?: string; ids?: string; targetUni?: string; limit?: string; random?: string } }>,
     reply: FastifyReply
   ) => {
-    const { subjectId, topicId, limit = '20', random } = req.query;
+    const { subjectId, topicId, subtopicId, ids, limit = '20', random } = req.query;
     const maxLimit = Math.min(100, Math.max(1, parseInt(limit, 10) || 20));
+
+    // Optional fetch-by-ids (used by the client FSRS review queue). Only well-formed UUIDs are accepted.
+    const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+    const idList = typeof ids === 'string' && ids.trim().length > 0
+      ? Array.from(new Set(ids.split(',').map((id) => id.trim()).filter((id) => uuidPattern.test(id)))).slice(0, 100)
+      : null;
+    if (idList && idList.length === 0) {
+      return { success: true, count: 0, questions: [] };
+    }
 
     if (!db) {
       return reply.status(503).send({ error: 'PostgreSQL database service unavailable' });
@@ -52,20 +61,36 @@ export const questionRoutes: FastifyPluginAsync<{ db: Pool; redis: RedisService 
 
       if (subjectId) {
         params.push(subjectId);
-        query += ` AND (q.subject_id = $${params.length}::uuid OR s.slug = $${params.length})`;
+        query += uuidPattern.test(subjectId)
+          ? ` AND q.subject_id = $${params.length}::uuid`
+          : ` AND s.slug = $${params.length}`;
       }
       if (topicId) {
         params.push(topicId);
-        query += ` AND (q.topic_id = $${params.length}::uuid OR t.slug = $${params.length})`;
+        query += uuidPattern.test(topicId)
+          ? ` AND q.topic_id = $${params.length}::uuid`
+          : ` AND t.slug = $${params.length}`;
+      }
+      if (subtopicId) {
+        if (!uuidPattern.test(subtopicId)) {
+          return reply.status(400).send({ error: 'subtopicId must be a UUID' });
+        }
+        params.push(subtopicId);
+        query += ` AND q.subtopic_id = $${params.length}::uuid`;
+      }
+      if (idList) {
+        params.push(idList);
+        query += ` AND q.id = ANY($${params.length}::uuid[])`;
       }
 
+      const effectiveLimit = idList ? idList.length : maxLimit;
       if (random === 'true' || random === '1') {
         const seed = crypto.randomUUID();
         params.push(seed);
-        params.push(maxLimit);
+        params.push(effectiveLimit);
         query += ` ORDER BY (q.id >= $${params.length - 1}::uuid) DESC, q.id ASC LIMIT $${params.length}`;
       } else {
-        params.push(maxLimit);
+        params.push(effectiveLimit);
         query += ` ORDER BY q.created_at DESC LIMIT $${params.length}`;
       }
 
@@ -146,6 +171,81 @@ export const questionRoutes: FastifyPluginAsync<{ db: Pool; redis: RedisService 
       return sendInternalError(reply, err);
     }
   });
+
+  // Structured question bank: subject -> chapter (academic_topics) -> topic (academic_subtopics)
+  // with live counts of active, approved questions. :subjectId accepts a UUID or a subject slug.
+  app.get('/api/v1/curriculum/subjects/:subjectId/chapters', async (
+    req: FastifyRequest<{ Params: { subjectId: string } }>,
+    reply: FastifyReply
+  ) => {
+    if (!db) {
+      return reply.status(503).send({ error: 'Database service unavailable' });
+    }
+    const rawSubject = (req.params.subjectId || '').trim();
+    if (!rawSubject || rawSubject.length > 120) {
+      return reply.status(400).send({ error: 'subjectId is required' });
+    }
+    const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(rawSubject);
+
+    try {
+      const subjectRes = await db.query(
+        isUuid
+          ? `SELECT id, slug, name FROM academic_subjects WHERE id = $1::uuid LIMIT 1`
+          : `SELECT id, slug, name FROM academic_subjects WHERE lower(slug) = lower($1) LIMIT 1`,
+        [rawSubject]
+      );
+      if (subjectRes.rowCount === 0) {
+        return reply.status(404).send({ success: false, error: 'Subject not found' });
+      }
+      const subject = subjectRes.rows[0];
+
+      const chapterRes = await db.query(`
+        SELECT
+          t.id,
+          t.slug,
+          t.name,
+          t.display_order AS "displayOrder",
+          (
+            SELECT COUNT(*)::int FROM questions q
+            WHERE q.topic_id = t.id AND q.is_active = true AND q.review_status = 'approved'
+          ) AS "questionCount",
+          COALESCE((
+            SELECT json_agg(json_build_object(
+                     'id', st.id,
+                     'slug', st.slug,
+                     'name', st.name,
+                     'questionCount', (
+                       SELECT COUNT(*)::int FROM questions q2
+                       WHERE q2.subtopic_id = st.id AND q2.is_active = true AND q2.review_status = 'approved'
+                     )
+                   ) ORDER BY st.display_order, st.name)
+            FROM academic_subtopics st
+            WHERE st.topic_id = t.id
+          ), '[]'::json) AS topics
+        FROM academic_topics t
+        WHERE t.subject_id = $1::uuid
+        ORDER BY t.display_order ASC, t.name ASC;
+      `, [subject.id]);
+
+      const totalRes = await db.query(
+        `SELECT COUNT(*)::int AS total FROM questions q
+         WHERE q.subject_id = $1::uuid AND q.is_active = true AND q.review_status = 'approved'`,
+        [subject.id]
+      );
+
+      return {
+        success: true,
+        subject: { id: subject.id, slug: subject.slug, name: subject.name },
+        totalQuestions: totalRes.rows[0]?.total ?? 0,
+        count: chapterRes.rows.length,
+        chapters: chapterRes.rows,
+      };
+    } catch (err: any) {
+      req.log.error(err, 'Failed to load subject chapter directory');
+      return sendInternalError(reply, err);
+    }
+  });
+
 
   // Learner Question Reports API
   app.get('/api/v1/user/question-reports', async (req: FastifyRequest, reply: FastifyReply) => {
