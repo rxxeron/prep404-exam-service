@@ -13,6 +13,44 @@ import { resolveCandidateIdentity } from '../services/learner_identity.service';
 import { recordLearnerEvent } from '../services/learner_analytics.service';
 
 /** Server-owned exam sessions (option scrambling) and scored submissions. */
+function triggerN8nExamWebhook(
+  payload: {
+    submissionId?: string | null;
+    examId: string;
+    examTitle?: string;
+    userId?: string | null;
+    score: number;
+    totalMarks: number;
+    correctCount: number;
+    wrongCount: number;
+    unansweredCount: number;
+    timeTakenSeconds: number;
+    rank?: number | null;
+    totalCandidates?: number;
+    isPractice: boolean;
+  },
+  log: FastifyRequest['log'],
+): void {
+  const webhookUrl = process.env.N8N_EXAM_WEBHOOK_URL?.trim();
+  if (!webhookUrl) return;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 3000);
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  const secret = process.env.N8N_WEBHOOK_SECRET?.trim();
+  if (secret) headers['x-prep404-webhook-secret'] = secret;
+
+  void fetch(webhookUrl, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ event: 'exam.submitted', occurredAt: new Date().toISOString(), ...payload }),
+    signal: controller.signal,
+  })
+    .catch((err) => {
+      log.warn({ err, examId: payload.examId }, 'Non-blocking n8n exam submission webhook failed');
+    })
+    .finally(() => clearTimeout(timer));
+}
+
 export const examSessionRoutes: FastifyPluginAsync<ExamRouteOptions> = async (
   app: FastifyInstance,
   opts: ExamRouteOptions,
@@ -372,6 +410,24 @@ export const examSessionRoutes: FastifyPluginAsync<ExamRouteOptions> = async (
         await recordExamSessionCompletion(db, examId, submittedSessionId).catch((err) =>
           req.log.warn({ err, examId }, 'Unable to record exam session completion')
         );
+      }
+
+      if (persisted) {
+        triggerN8nExamWebhook({
+          submissionId: persisted.submissionId ?? null,
+          examId,
+          examTitle: exam.title,
+          userId: identity.userId ?? null,
+          score,
+          totalMarks: Number(exam.total_marks || 0),
+          correctCount,
+          wrongCount,
+          unansweredCount,
+          timeTakenSeconds: authoritativeTimeTaken,
+          rank: liveRank || null,
+          totalCandidates: totalParticipants,
+          isPractice: isPracticeMode,
+        }, req.log);
       }
 
       return {
@@ -759,6 +815,24 @@ export const examSessionRoutes: FastifyPluginAsync<ExamRouteOptions> = async (
       }
       const totalCandidates = rankInfo?.totalCandidates ?? ((await redis.getExamTotalParticipants(examId)) || 1);
       await recordExamSessionCompletion(db, examId, sessionId).catch((err) => req.log.warn({ err, examId }, 'Unable to record dynamic exam completion'));
+
+      if (submissionId) {
+        triggerN8nExamWebhook({
+          submissionId,
+          examId,
+          examTitle: exam.title,
+          userId: userId ?? null,
+          score,
+          totalMarks: Number(exam.total_marks || 0),
+          correctCount,
+          wrongCount,
+          unansweredCount,
+          timeTakenSeconds: authoritativeTimeTaken,
+          rank: rankInfo?.rank ?? null,
+          totalCandidates,
+          isPractice: isPracticeMode,
+        }, req.log);
+      }
 
       return {
         success: true,
