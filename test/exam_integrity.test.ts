@@ -1,4 +1,5 @@
 import assert from 'assert';
+import { isSafeWebhookUrl } from '../src/routes/exam_session.routes';
 import { AnswerTimingSchema, IntegritySignalsSchema, scoreIntegrity } from '../src/services/exam_integrity.service';
 
 console.log('Running exam_integrity.test.ts...');
@@ -36,3 +37,12 @@ const Route = z.object({ answers: z.record(z.string()), integrity: IntegritySign
 const r = Route.safeParse({ answers: {}, integrity: { awayCount: -5 }, answerTiming: { 'offline-q1': { ms: 10 } } });
 assert.ok(r.success && r.data.integrity === undefined && r.data.answerTiming === undefined);
 console.log('bad telemetry is dropped, not rejected');
+
+// n8n webhook must not leave the private network unencrypted.
+{
+  const ok = ['https://n8n.prep404.com/webhook/x', 'http://n8n:5678/webhook/x', 'http://localhost:5678/x', 'http://10.0.0.5/x', 'http://172.20.1.2/x', 'http://192.168.1.9/x'];
+  const bad = ['http://n8n.prep404.com/webhook/x', 'http://8.8.8.8/x', 'ftp://n8n/x', 'not a url', 'http://172.32.0.1/x'];
+  for (const u of ok) if (!isSafeWebhookUrl(u)) throw new Error(`expected allowed: ${u}`);
+  for (const u of bad) if (isSafeWebhookUrl(u)) throw new Error(`expected blocked: ${u}`);
+  console.log('webhook url guard ok');
+}

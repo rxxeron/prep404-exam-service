@@ -14,6 +14,29 @@ import { resolveCandidateIdentity } from '../services/learner_identity.service';
 import { recordLearnerEvent } from '../services/learner_analytics.service';
 
 /** Server-owned exam sessions (option scrambling) and scored submissions. */
+/**
+ * The webhook carries a shared secret, the learner id and exam results, so it must
+ * be encrypted in transit. Plain http is allowed only for hosts that never leave the
+ * private network: localhost, docker-compose service names, and private IPv4 ranges.
+ */
+export function isSafeWebhookUrl(raw: string): boolean {
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    return false;
+  }
+  if (url.protocol === 'https:') return true;
+  if (url.protocol !== 'http:') return false;
+  const host = url.hostname.replace(/^\[|\]$/g, '');
+  if (host === 'localhost' || host === '::1') return true;
+  if (/^[a-z0-9-]+$/i.test(host) && !/^\d+$/.test(host)) return true; // docker service name, e.g. "n8n"
+  const m = host.match(/^(\d{1,3})\.(\d{1,3})\.\d{1,3}\.\d{1,3}$/);
+  if (!m) return false;
+  const [a, b] = [Number(m[1]), Number(m[2])];
+  return a === 10 || a === 127 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
+}
+
 function triggerN8nExamWebhook(
   payload: {
     submissionId?: string | null;
@@ -34,6 +57,10 @@ function triggerN8nExamWebhook(
 ): void {
   const webhookUrl = process.env.N8N_EXAM_WEBHOOK_URL?.trim();
   if (!webhookUrl) return;
+  if (!isSafeWebhookUrl(webhookUrl)) {
+    log.error('N8N_EXAM_WEBHOOK_URL must use https (plain http is allowed only for internal hosts); webhook not sent');
+    return;
+  }
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 3000);
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
