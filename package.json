@@ -7,7 +7,7 @@
     "build": "tsc",
     "start": "node dist/server.js",
     "dev": "tsx watch src/server.ts",
-    "test": "tsx test/exam_feed.test.ts"
+    "test": "tsx test/exam_feed.test.ts && tsx test/exam_integrity.test.ts"
   },
   "dependencies": {
     "@fastify/cors": "^9.0.1",

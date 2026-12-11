@@ -8,6 +8,7 @@ import { createHash, randomUUID } from 'crypto';
 import { registerExamSubmissionIdempotency } from '../services/exam_idempotency.service';
 import { ExamScoringService } from '../services/exam_scoring.service';
 import { hashExamSessionId, recordExamSessionCompletion, recordExamSessionFailure, recordExamSessionStart } from '../services/exam_session_telemetry.service';
+import { AnswerTimingSchema, IntegritySignalsSchema, recordAttemptSignals } from '../services/exam_integrity.service';
 import { persistExamAttempt, PersistedAttempt, SubmissionPersistenceError } from '../services/exam_submission.service';
 import { resolveCandidateIdentity } from '../services/learner_identity.service';
 import { recordLearnerEvent } from '../services/learner_analytics.service';
@@ -210,6 +211,8 @@ export const examSessionRoutes: FastifyPluginAsync<ExamRouteOptions> = async (
     answers: z.record(z.string()),
     timeTakenSeconds: z.number().positive(),
     questionsSnapshot: z.array(z.any()).optional(),
+    integrity: IntegritySignalsSchema.optional().catch(undefined),
+    answerTiming: AnswerTimingSchema.optional().catch(undefined),
   });
 
   app.post('/api/v1/exam/:id/submit', async (req: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) => {
@@ -412,6 +415,17 @@ export const examSessionRoutes: FastifyPluginAsync<ExamRouteOptions> = async (
         );
       }
 
+      if (persisted?.submissionId && identity.userId && (parse.data.integrity || parse.data.answerTiming)) {
+        await recordAttemptSignals(db, {
+          submissionId: persisted.submissionId,
+          userId: identity.userId,
+          examId: authoritativeExamId,
+          durationSeconds: exam.duration_seconds || authoritativeTimeTaken,
+          signals: parse.data.integrity,
+          timing: parse.data.answerTiming,
+        }).catch((err) => req.log.warn({ err, examId }, 'Exam integrity signals were not recorded'));
+      }
+
       if (persisted) {
         triggerN8nExamWebhook({
           submissionId: persisted.submissionId ?? null,
@@ -464,6 +478,8 @@ export const examSessionRoutes: FastifyPluginAsync<ExamRouteOptions> = async (
     answers: z.record(z.string()),
     timeTakenSeconds: z.number().positive(),
     questionsSnapshot: z.array(z.any()).optional(),
+    integrity: IntegritySignalsSchema.optional().catch(undefined),
+    answerTiming: AnswerTimingSchema.optional().catch(undefined),
   });
 
   app.post('/api/v1/exam/:id/submit-session', async (req: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) => {
@@ -815,6 +831,17 @@ export const examSessionRoutes: FastifyPluginAsync<ExamRouteOptions> = async (
       }
       const totalCandidates = rankInfo?.totalCandidates ?? ((await redis.getExamTotalParticipants(examId)) || 1);
       await recordExamSessionCompletion(db, examId, sessionId).catch((err) => req.log.warn({ err, examId }, 'Unable to record dynamic exam completion'));
+
+      if (submissionId && userId && (parse.data.integrity || parse.data.answerTiming)) {
+        await recordAttemptSignals(db, {
+          submissionId,
+          userId,
+          examId: authoritativeExamId,
+          durationSeconds: exam.duration_seconds || authoritativeTimeTaken,
+          signals: parse.data.integrity,
+          timing: parse.data.answerTiming,
+        }).catch((err) => req.log.warn({ err, examId }, 'Exam integrity signals were not recorded'));
+      }
 
       if (submissionId) {
         triggerN8nExamWebhook({
