@@ -1052,13 +1052,63 @@ export const examSessionRoutes: FastifyPluginAsync<ExamRouteOptions> = async (
   });
 
   // =========================================================================
+  // 11b. RECORD PRACTICE / OFFLINE MISTAKES INTO THE VAULT
+  // Used by the app for practice packs and offline fallback scoring, where
+  // grading happened on-device. Only the verified session user can write.
+  // =========================================================================
+  const vaultMistakesSchema = z.object({
+    questionIds: z.array(z.string().uuid()).min(1).max(200),
+    universityCode: z.string().trim().min(1).max(40).optional(),
+  });
+
+  app.post('/api/v1/user/vault/mistakes', async (req: FastifyRequest, reply: FastifyReply) => {
+    if (!db) return reply.status(503).send({ error: 'Database service unavailable' });
+
+    const identity = await resolveCandidateIdentity(req);
+    const userId = identity.userId;
+    if (!userId) {
+      return reply.status(401).send({ error: 'Sign in to save mistakes to your vault.' });
+    }
+
+    const parsed = vaultMistakesSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return reply.status(400).send({ error: 'questionIds must be 1-200 question UUIDs.' });
+    }
+
+    const questionIds = [...new Set(parsed.data.questionIds)];
+    const uCode = (parsed.data.universityCode || 'gen').toLowerCase();
+
+    try {
+      // Only ids that exist in the question bank; unknown ids are ignored.
+      const res = await db.query(`
+        INSERT INTO mistake_vault (
+          user_id, question_id, university_code, wrong_count, next_review_at, is_mastered, last_reviewed_at
+        )
+        SELECT $1::uuid, q.id, $3, 1, NOW() + INTERVAL '1 day', false, NOW()
+        FROM questions q
+        WHERE q.id = ANY($2::uuid[])
+        ON CONFLICT (user_id, question_id) DO UPDATE SET
+          wrong_count = mistake_vault.wrong_count + 1,
+          is_mastered = false,
+          next_review_at = NOW() + INTERVAL '1 day',
+          last_reviewed_at = NOW();
+      `, [userId, questionIds, uCode]);
+      return reply.status(201).send({ success: true, recorded: res.rowCount ?? 0 });
+    } catch (err) {
+      return sendInternalError(reply, err);
+    }
+  });
+
+  // =========================================================================
   // 12. USER-SPECIFIC MISTAKE & SKIPPED VAULT WITH TOPIC DEFICIT RANKING
   // =========================================================================
   app.get('/api/v1/user/vault/summary', async (req: FastifyRequest<{ Querystring: { userId?: string } }>, reply: FastifyReply) => {
     if (!db) return reply.status(503).send({ error: 'Database service unavailable' });
 
     const identity = await resolveCandidateIdentity(req);
-    const userId = identity.userId || req.query.userId || (req.headers['x-user-id'] as string) || null;
+    // Only the verified session user: a client-supplied userId would let
+    // anyone read another learner's vault.
+    const userId = identity.userId;
     if (!userId) {
       return reply.status(401).send({ error: 'Sign in to access your personal mistake and skipped question vault.' });
     }
