@@ -8,11 +8,77 @@ import { createHash, randomUUID } from 'crypto';
 import { registerExamSubmissionIdempotency } from '../services/exam_idempotency.service';
 import { ExamScoringService } from '../services/exam_scoring.service';
 import { hashExamSessionId, recordExamSessionCompletion, recordExamSessionFailure, recordExamSessionStart } from '../services/exam_session_telemetry.service';
+import { AnswerTimingSchema, IntegritySignalsSchema, recordAttemptSignals } from '../services/exam_integrity.service';
 import { persistExamAttempt, PersistedAttempt, SubmissionPersistenceError } from '../services/exam_submission.service';
 import { resolveCandidateIdentity } from '../services/learner_identity.service';
 import { recordLearnerEvent } from '../services/learner_analytics.service';
 
 /** Server-owned exam sessions (option scrambling) and scored submissions. */
+/**
+ * The webhook carries a shared secret, the learner id and exam results, so it must
+ * be encrypted in transit. Plain http is allowed only for hosts that never leave the
+ * private network: localhost, docker-compose service names, and private IPv4 ranges.
+ */
+export function isSafeWebhookUrl(raw: string): boolean {
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    return false;
+  }
+  if (url.protocol === 'https:') return true;
+  if (url.protocol !== 'http:') return false;
+  const host = url.hostname.replace(/^\[|\]$/g, '');
+  if (host === 'localhost' || host === '::1') return true;
+  if (/^[a-z0-9-]+$/i.test(host) && !/^\d+$/.test(host)) return true; // docker service name, e.g. "n8n"
+  const m = host.match(/^(\d{1,3})\.(\d{1,3})\.\d{1,3}\.\d{1,3}$/);
+  if (!m) return false;
+  const [a, b] = [Number(m[1]), Number(m[2])];
+  return a === 10 || a === 127 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
+}
+
+function triggerN8nExamWebhook(
+  payload: {
+    submissionId?: string | null;
+    examId: string;
+    examTitle?: string;
+    userId?: string | null;
+    score: number;
+    totalMarks: number;
+    correctCount: number;
+    wrongCount: number;
+    unansweredCount: number;
+    timeTakenSeconds: number;
+    rank?: number | null;
+    totalCandidates?: number;
+    isPractice: boolean;
+  },
+  log: FastifyRequest['log'],
+): void {
+  const webhookUrl = process.env.N8N_EXAM_WEBHOOK_URL?.trim();
+  if (!webhookUrl) return;
+  if (!isSafeWebhookUrl(webhookUrl)) {
+    log.error('N8N_EXAM_WEBHOOK_URL must use https (plain http is allowed only for internal hosts); webhook not sent');
+    return;
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 3000);
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  const secret = process.env.N8N_WEBHOOK_SECRET?.trim();
+  if (secret) headers['x-prep404-webhook-secret'] = secret;
+
+  void fetch(webhookUrl, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ event: 'exam.submitted', occurredAt: new Date().toISOString(), ...payload }),
+    signal: controller.signal,
+  })
+    .catch((err) => {
+      log.warn({ err, examId: payload.examId }, 'Non-blocking n8n exam submission webhook failed');
+    })
+    .finally(() => clearTimeout(timer));
+}
+
 export const examSessionRoutes: FastifyPluginAsync<ExamRouteOptions> = async (
   app: FastifyInstance,
   opts: ExamRouteOptions,
@@ -172,6 +238,8 @@ export const examSessionRoutes: FastifyPluginAsync<ExamRouteOptions> = async (
     answers: z.record(z.string()),
     timeTakenSeconds: z.number().positive(),
     questionsSnapshot: z.array(z.any()).optional(),
+    integrity: IntegritySignalsSchema.optional().catch(undefined),
+    answerTiming: AnswerTimingSchema.optional().catch(undefined),
   });
 
   app.post('/api/v1/exam/:id/submit', async (req: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) => {
@@ -374,6 +442,35 @@ export const examSessionRoutes: FastifyPluginAsync<ExamRouteOptions> = async (
         );
       }
 
+      if (persisted?.submissionId && identity.userId && (parse.data.integrity || parse.data.answerTiming)) {
+        await recordAttemptSignals(db, {
+          submissionId: persisted.submissionId,
+          userId: identity.userId,
+          examId: authoritativeExamId,
+          durationSeconds: exam.duration_seconds || authoritativeTimeTaken,
+          signals: parse.data.integrity,
+          timing: parse.data.answerTiming,
+        }).catch((err) => req.log.warn({ err, examId }, 'Exam integrity signals were not recorded'));
+      }
+
+      if (persisted) {
+        triggerN8nExamWebhook({
+          submissionId: persisted.submissionId ?? null,
+          examId,
+          examTitle: exam.title,
+          userId: identity.userId ?? null,
+          score,
+          totalMarks: Number(exam.total_marks || 0),
+          correctCount,
+          wrongCount,
+          unansweredCount,
+          timeTakenSeconds: authoritativeTimeTaken,
+          rank: liveRank || null,
+          totalCandidates: totalParticipants,
+          isPractice: isPracticeMode,
+        }, req.log);
+      }
+
       return {
         success: true,
         submissionPersisted: Boolean(persisted),
@@ -408,6 +505,8 @@ export const examSessionRoutes: FastifyPluginAsync<ExamRouteOptions> = async (
     answers: z.record(z.string()),
     timeTakenSeconds: z.number().positive(),
     questionsSnapshot: z.array(z.any()).optional(),
+    integrity: IntegritySignalsSchema.optional().catch(undefined),
+    answerTiming: AnswerTimingSchema.optional().catch(undefined),
   });
 
   app.post('/api/v1/exam/:id/submit-session', async (req: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) => {
@@ -760,6 +859,35 @@ export const examSessionRoutes: FastifyPluginAsync<ExamRouteOptions> = async (
       const totalCandidates = rankInfo?.totalCandidates ?? ((await redis.getExamTotalParticipants(examId)) || 1);
       await recordExamSessionCompletion(db, examId, sessionId).catch((err) => req.log.warn({ err, examId }, 'Unable to record dynamic exam completion'));
 
+      if (submissionId && userId && (parse.data.integrity || parse.data.answerTiming)) {
+        await recordAttemptSignals(db, {
+          submissionId,
+          userId,
+          examId: authoritativeExamId,
+          durationSeconds: exam.duration_seconds || authoritativeTimeTaken,
+          signals: parse.data.integrity,
+          timing: parse.data.answerTiming,
+        }).catch((err) => req.log.warn({ err, examId }, 'Exam integrity signals were not recorded'));
+      }
+
+      if (submissionId) {
+        triggerN8nExamWebhook({
+          submissionId,
+          examId,
+          examTitle: exam.title,
+          userId: userId ?? null,
+          score,
+          totalMarks: Number(exam.total_marks || 0),
+          correctCount,
+          wrongCount,
+          unansweredCount,
+          timeTakenSeconds: authoritativeTimeTaken,
+          rank: rankInfo?.rank ?? null,
+          totalCandidates,
+          isPractice: isPracticeMode,
+        }, req.log);
+      }
+
       return {
         success: true,
         submissionId: submissionId || null,
@@ -978,13 +1106,63 @@ export const examSessionRoutes: FastifyPluginAsync<ExamRouteOptions> = async (
   });
 
   // =========================================================================
+  // 11b. RECORD PRACTICE / OFFLINE MISTAKES INTO THE VAULT
+  // Used by the app for practice packs and offline fallback scoring, where
+  // grading happened on-device. Only the verified session user can write.
+  // =========================================================================
+  const vaultMistakesSchema = z.object({
+    questionIds: z.array(z.string().uuid()).min(1).max(200),
+    universityCode: z.string().trim().min(1).max(40).optional(),
+  });
+
+  app.post('/api/v1/user/vault/mistakes', async (req: FastifyRequest, reply: FastifyReply) => {
+    if (!db) return reply.status(503).send({ error: 'Database service unavailable' });
+
+    const identity = await resolveCandidateIdentity(req);
+    const userId = identity.userId;
+    if (!userId) {
+      return reply.status(401).send({ error: 'Sign in to save mistakes to your vault.' });
+    }
+
+    const parsed = vaultMistakesSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return reply.status(400).send({ error: 'questionIds must be 1-200 question UUIDs.' });
+    }
+
+    const questionIds = [...new Set(parsed.data.questionIds)];
+    const uCode = (parsed.data.universityCode || 'gen').toLowerCase();
+
+    try {
+      // Only ids that exist in the question bank; unknown ids are ignored.
+      const res = await db.query(`
+        INSERT INTO mistake_vault (
+          user_id, question_id, university_code, wrong_count, next_review_at, is_mastered, last_reviewed_at
+        )
+        SELECT $1::uuid, q.id, $3, 1, NOW() + INTERVAL '1 day', false, NOW()
+        FROM questions q
+        WHERE q.id = ANY($2::uuid[])
+        ON CONFLICT (user_id, question_id) DO UPDATE SET
+          wrong_count = mistake_vault.wrong_count + 1,
+          is_mastered = false,
+          next_review_at = NOW() + INTERVAL '1 day',
+          last_reviewed_at = NOW();
+      `, [userId, questionIds, uCode]);
+      return reply.status(201).send({ success: true, recorded: res.rowCount ?? 0 });
+    } catch (err) {
+      return sendInternalError(reply, err);
+    }
+  });
+
+  // =========================================================================
   // 12. USER-SPECIFIC MISTAKE & SKIPPED VAULT WITH TOPIC DEFICIT RANKING
   // =========================================================================
   app.get('/api/v1/user/vault/summary', async (req: FastifyRequest<{ Querystring: { userId?: string } }>, reply: FastifyReply) => {
     if (!db) return reply.status(503).send({ error: 'Database service unavailable' });
 
     const identity = await resolveCandidateIdentity(req);
-    const userId = identity.userId || req.query.userId || (req.headers['x-user-id'] as string) || null;
+    // Only the verified session user: a client-supplied userId would let
+    // anyone read another learner's vault.
+    const userId = identity.userId;
     if (!userId) {
       return reply.status(401).send({ error: 'Sign in to access your personal mistake and skipped question vault.' });
     }
